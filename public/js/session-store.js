@@ -40,6 +40,18 @@
 
   var api = {
     TTL: TTL,
+    getPlayerId: function() {
+      var l = ls();
+      var pid = null;
+      if (l) {
+        try { pid = l.getItem('gn_player_id'); } catch (e) {}
+      }
+      if (!pid || typeof pid !== 'string' || pid.length < 8) {
+        pid = 'p_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+        if (l) { try { l.setItem('gn_player_id', pid); } catch (e) {} }
+      }
+      return pid;
+    },
     // Returns { roomId, resumeToken, playerIndex, game } or null (expired data is cleared).
     get: function(now) {
       var d = read();

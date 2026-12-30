@@ -8,11 +8,15 @@
   }
   cacheElements();
 
+  const urlParams = new URLSearchParams(location.search);
+  const urlRoom = urlParams.get('room') ? urlParams.get('room').trim().toUpperCase() : null;
   const saved = GNSession.get() || {};
-  let game = saved.game || null;
-  const roomId = saved.roomId || null;
-  let playerIndex = parseInt(saved.playerIndex);
-  const resumeToken = saved.resumeToken || null;
+  let game = (urlRoom && saved.roomId !== urlRoom) ? 'indianrummy' : (saved.game || null);
+  const roomId = urlRoom || saved.roomId || null;
+  let playerIndex = (urlRoom && saved.roomId !== urlRoom) ? NaN : parseInt(saved.playerIndex);
+  const resumeToken = (urlRoom && saved.roomId !== urlRoom) ? null : (saved.resumeToken || null);
+  let pendingJoinPin = null;
+  let hostPin = null;
 
 
   let ws, state, players, currentRenderer;
@@ -40,7 +44,7 @@
     'reversi', 'gomoku', 'chess', 'connect4', 'checkers', 'chinesechess', 'go9', 'hearts', 'battleship',
     'tictactoe', 'numberbomb', 'twentyfour', 'uno', 'doudizhu', 'bigtwo', 'texas', 'liarsbar',
     'exploding-kittens', 'flightchess', 'mahjong-sichuan', 'mahjong-cantonese',
-    'monopoly', 'werewolf', 'sanguo', 'rummikub', 'davinci', '2048', 'snakebattle', 'sudoku', 'sheeptile', 'undercover', 'quizrace', 'paodekuai', 'blackjack', 'liarsdice', 'pool', 'guandan'
+    'monopoly', 'werewolf', 'sanguo', 'rummikub', 'davinci', '2048', 'snakebattle', 'sudoku', 'sheeptile', 'undercover', 'quizrace', 'paodekuai', 'blackjack', 'liarsdice', 'pool', 'guandan', 'indianrummy'
   ];
 
   // ---- Game name lookup ----
@@ -251,7 +255,7 @@
     if (ws) { try { ws.close(); } catch(e) {} }
     ws = new WebSocket(getSocketURL());
     const sock = ws;
-    ws.onopen = () => send('join_room', { roomId, resumeToken, lang: window.__ACTIVE_LANG || 'zh' });
+    ws.onopen = () => send('join_room', { roomId, resumeToken, playerId: window.GNSession ? window.GNSession.getPlayerId() : null, pin: pendingJoinPin || undefined, lang: 'en' });
 
     const handlers = {
       room_joined(msg) {
@@ -352,12 +356,26 @@
       host_changed(msg) {
         showToast(msg.hostIndex === playerIndex ? _t('host_you') : tf('host_changed', msg.name || 'Player'));
       },
+      room_reaction(msg) {
+        if (typeof window._onRummySocialEvent === 'function') window._onRummySocialEvent(msg);
+      },
+      room_throwable(msg) {
+        if (typeof window._onRummySocialEvent === 'function') window._onRummySocialEvent(msg);
+      },
+      room_social_settings(msg) {
+        window._rummySocialSettings = {
+          reactionsEnabled: msg.reactionsEnabled !== false,
+          chatEnabled: msg.chatEnabled !== false,
+        };
+        if (typeof window._onRummySocialEvent === 'function') window._onRummySocialEvent(msg);
+      },
       room_update(msg) {
         players = msg.players || players;
         roomPhase = msg.phase || roomPhase;
         if (msg.options) roomOptions = msg.options;
         if (msg.isPrivate !== undefined) roomOptions.isPrivate = !!msg.isPrivate;
         updateWaitingRoom();
+        if (roomPhase === 'playing' && state) renderGame();
       },
       player_index_updated(msg) {
         playerIndex = msg.playerIndex;
@@ -373,6 +391,17 @@
         handlePlayerChange(msg, 'player_left');
       },
       error(msg) {
+        if (msg.code === 'PIN_REQUIRED' || msg.code === 'WRONG_PIN') {
+          if (msg.code === 'WRONG_PIN') showToast(msg.message);
+          var entered = window.prompt(_t('ir_pin_prompt'));
+          if (entered && entered.trim()) {
+            pendingJoinPin = entered.trim();
+            send('join_room', { roomId, resumeToken, playerId: window.GNSession ? window.GNSession.getPlayerId() : null, pin: pendingJoinPin, lang: 'en' });
+          } else {
+            clearExpiredRoomAndReturn();
+          }
+          return;
+        }
         if (msg.code === 'ROOM_NOT_FOUND' || (!state && /房间不存在|房间已结束/.test(msg.message || ''))) {
           clearExpiredRoomAndReturn();
           return;
@@ -405,6 +434,10 @@
     };
 
     function handleRoomJoined(msg) {
+      var isFreshDirectJoin = !!(urlRoom && !resumeToken && msg.playerIndex != null && msg.playerIndex >= 0);
+      if (msg.game) game = msg.game;
+      if (typeof msg.playerIndex === 'number') playerIndex = msg.playerIndex;
+      if (msg.hostPin !== undefined) hostPin = msg.hostPin;
       state = msg.state || state;
       players = msg.players || players;
       window._players = players;
@@ -413,7 +446,19 @@
       if (msg.options) roomOptions = msg.options;
       if (msg.isPrivate !== undefined) roomOptions.isPrivate = !!msg.isPrivate;
       if (msg.match !== undefined) match = msg.match;
-      if (msg.resumeToken) GNSession.set({ resumeToken: msg.resumeToken });
+      if (msg.socialSettings) {
+        window._rummySocialSettings = {
+          reactionsEnabled: msg.socialSettings.reactionsEnabled !== false,
+          chatEnabled: msg.socialSettings.chatEnabled !== false,
+        };
+        if (typeof window._onRummySocialEvent === 'function') {
+          window._onRummySocialEvent({ type: 'room_social_settings', reactionsEnabled: window._rummySocialSettings.reactionsEnabled, chatEnabled: window._rummySocialSettings.chatEnabled });
+        }
+      }
+      if (msg.resumeToken) GNSession.set({ roomId, playerIndex, game, resumeToken: msg.resumeToken });
+      if (isFreshDirectJoin && window.GNSession) {
+        GNSession.sendProfile(ws);
+      }
       restoreSavedOptions(msg);
       updateWaitingRoom();
       if (roomPhase === 'playing') {
@@ -422,19 +467,44 @@
       }
     }
 
+    function saveOptField(key, val) {
+      try {
+        var s = JSON.parse(localStorage.getItem('gn_opts_' + game) || '{}') || {};
+        s[key] = val;
+        localStorage.setItem('gn_opts_' + game, JSON.stringify(s));
+      } catch (e) {}
+    }
+
     // A fresh room (no options set yet) gets the host's last options for this game back.
+    let restoredBotsOnce = false;
     function restoreSavedOptions(msg) {
       if (roomPhase === 'playing' || !msg.options) return;
       const me = (msg.players || []).find(function(p) { return p.index === playerIndex && !p.isBot; });
       if (!me || !me.isHost) return;
-      if (Object.keys(msg.options).some(function(k) { return k !== 'isPrivate'; })) return;
-      let saved = null;
-      try { saved = JSON.parse(localStorage.getItem('gn_opts_' + game) || 'null'); } catch (e) {}
-      if (!saved || typeof saved !== 'object') return;
-      Object.keys(saved).forEach(function(k) {
-        roomOptions[k] = saved[k];
-        send('set_option', { key: k, value: saved[k] });
-      });
+      let savedOpts = null;
+      try { savedOpts = JSON.parse(localStorage.getItem('gn_opts_' + game) || 'null'); } catch (e) {}
+      if (!savedOpts || typeof savedOpts !== 'object') return;
+      if (!Object.keys(msg.options).some(function(k) { return k !== 'isPrivate'; })) {
+        Object.keys(savedOpts).forEach(function(k) {
+          if (k === 'botCount') return;
+          roomOptions[k] = savedOpts[k];
+          send('set_option', { key: k, value: savedOpts[k] });
+        });
+      }
+      var skipBotRestore = false;
+      try {
+        skipBotRestore = sessionStorage.getItem('gn_skip_bot_restore') === '1';
+        if (skipBotRestore) sessionStorage.removeItem('gn_skip_bot_restore');
+      } catch (e) {}
+      var currentBots = (msg.players || []).filter(function(p) { return p.isBot; }).length;
+      if (!restoredBotsOnce && !skipBotRestore && currentBots === 0 && savedOpts.botCount > 0) {
+        restoredBotsOnce = true;
+        for (var b = 0; b < Math.min(9, Number(savedOpts.botCount) || 0); b++) {
+          send('add_bot');
+        }
+      } else {
+        restoredBotsOnce = true;
+      }
     }
 
     function handlePlayerChange(msg, type) {
@@ -534,8 +604,19 @@
     } catch (e) { wakeLockPending = false; }
   }
 
-  let muted = false;
-  try { muted = localStorage.getItem('gn_muted') === '1'; } catch (e) {}
+  window._rummySocialSettings = window._rummySocialSettings || { reactionsEnabled: true, chatEnabled: true };
+  window.sendRummyReaction = function(emojiId) {
+    send('send_reaction', { emojiId: emojiId });
+  };
+  window.sendRummyThrowable = function(targetIndex, throwableId) {
+    send('send_throwable', { targetIndex: targetIndex, throwableId: throwableId });
+  };
+
+  let muted = true;
+  try {
+    var rawMute = localStorage.getItem('gn_muted');
+    muted = (rawMute === null) ? true : (rawMute === '1');
+  } catch (e) {}
   function renderMuteBtn() {
     if (!el.muteBtn) return;
     var label = _t('mute_toggle_title');
@@ -580,12 +661,36 @@
           if (typeof showGameTutorial === 'function') showGameTutorial(g);
         });
 
+        addItem(_t('ir_change_profile'), function() {
+          sheet.close();
+          if (typeof window.openProfileMenuModal === 'function') window.openProfileMenuModal();
+        });
+
         addItem(muted ? _t('ui_sound_off') : _t('ui_sound_on'), function(btn) {
           muted = !muted;
           try { localStorage.setItem('gn_muted', muted ? '1' : '0'); } catch (e) {}
           renderMuteBtn();
           btn.textContent = muted ? _t('ui_sound_off') : _t('ui_sound_on');
         });
+
+        var hideAnims = false;
+        try { hideAnims = localStorage.getItem('ir_hide_anims') === '1'; } catch (e) {}
+        addItem(hideAnims ? _t('ir_hide_anims_on') : _t('ir_hide_anims_off'), function(btn) {
+          hideAnims = !hideAnims;
+          try { localStorage.setItem('ir_hide_anims', hideAnims ? '1' : '0'); } catch (e) {}
+          btn.textContent = hideAnims ? _t('ir_hide_anims_on') : _t('ir_hide_anims_off');
+          if (typeof window._onRummyHideAnimsChange === 'function') window._onRummyHideAnimsChange(hideAnims);
+        });
+
+        if (isHost) {
+          var sSettings = window._rummySocialSettings || { reactionsEnabled: true, chatEnabled: true };
+          addItem(sSettings.reactionsEnabled !== false ? _t('ir_host_reactions_on') : _t('ir_host_reactions_off'), function(btn) {
+            var nextVal = !(window._rummySocialSettings && window._rummySocialSettings.reactionsEnabled !== false);
+            window._rummySocialSettings = Object.assign({}, window._rummySocialSettings, { reactionsEnabled: nextVal });
+            send('set_social_setting', { key: 'reactionsEnabled', enabled: nextVal });
+            btn.textContent = nextVal ? _t('ir_host_reactions_on') : _t('ir_host_reactions_off');
+          });
+        }
 
         var canHaptic = (typeof navigator !== 'undefined' && !!navigator.vibrate) || !!(window.GameNestNative && window.GameNestNative.haptic);
         if (canHaptic) {
@@ -884,7 +989,9 @@
     if (el.qrImage && roomId) el.qrImage.src = '/qr?room=' + roomId;
     prefetchShareUrl();
     syncWakeLock();
-    if (el.qrRoomCode && roomId) el.qrRoomCode.textContent = roomId;
+    if (el.qrRoomCode && roomId) {
+      el.qrRoomCode.textContent = hostPin ? (roomId + ' · ' + _tf('ir_pin_badge', hostPin)) : roomId;
+    }
     el.playerBar.style.display = 'none';
     el.status.style.display = 'none';
     el.gameActions.style.display = 'none';
@@ -958,6 +1065,18 @@
         target.appendChild(optSegRow(_t('rc_win_rounds_label'), 'maxRounds', [3, 5, 7, 10].map(function(n) {
           return { value: n, label: n + _t('rounds') };
         }), mr));
+      });
+    } else if (game === 'indianrummy') {
+      var irTimer = (roomOptions.turnTimer !== undefined && roomOptions.turnTimer !== null) ? Number(roomOptions.turnTimer) : 45;
+      parts.push('Turn timer: ' + (irTimer === 0 ? 'Off' : irTimer + 's'));
+      builders.push(function(target) {
+        target.appendChild(optSegRow('Turn timer', 'turnTimer', [
+          { value: 0, label: 'Off' },
+          { value: 30, label: '30s' },
+          { value: 45, label: '45s' },
+          { value: 60, label: '60s' },
+          { value: 90, label: '90s' }
+        ], irTimer));
       });
     } else if (game === 'rummikub') {
       var breakOn = roomOptions.requireBreak !== false;
@@ -1661,6 +1780,13 @@
     // Update shared shell copy
     updateSharedShell();
 
+    // Skip the waiting-room name picker on later visits when a saved profile name exists;
+    // users can still change name & avatar from the menu anytime.
+    var hasSavedProfile = !!(window.GNSession && GNSession.getProfile && GNSession.getProfile().name);
+    if (el.profileEdit) {
+      el.profileEdit.style.display = hasSavedProfile ? 'none' : 'flex';
+    }
+
     // Profile: name + avatar
     var avatarEmoji = el.avatarEmoji;
     var nameInput = el.nameInput;
@@ -1736,10 +1862,8 @@
           if (isHost) tagsHtml += '<button class="waiting-slot-xbtn" data-bot-index="' + i + '" title="' + _t('remove_bot') + '">✕</button>';
         } else if (disconnected) {
           tagsHtml += '<span class="waiting-slot-badge" style="background:#fff3e0;color:#e67e22">📱 ' + _t('in_lobby') + '</span>';
-        } else if (player.ready) {
-          tagsHtml += '<span class="waiting-slot-badge ready">✓ ' + _t('ready_status') + '</span>';
         } else {
-          tagsHtml += '<span class="waiting-slot-badge">' + _t('not_ready') + '</span>';
+          tagsHtml += '<span class="waiting-slot-badge ready">✓ ' + _t('ready_status') + '</span>';
         }
         // 房主可移出真人玩家（不能踢自己/房主）
         if (isHost && !player.isBot && !player.isHost) {
@@ -1785,6 +1909,8 @@
         e.stopPropagation();
         if (!window.confirm(_t('confirm_remove_bot'))) return;
         const botIndex = parseInt(this.dataset.botIndex, 10);
+        const curBots = players ? players.filter(p => p.isBot).length : 1;
+        saveOptField('botCount', Math.max(0, curBots - 1));
         send('remove_bot', { botIndex });
       });
     });
@@ -1806,39 +1932,21 @@
     const addBotBtn = el.addBotBtn;
     const waitingStatus = el.waitingStatus;
 
-    // Ready button
+    // Ready button removed: host and bots (and joiners) count as ready
     if (readyBtn) {
-      readyBtn.style.display = '';
-      if (myReady) {
-        readyBtn.textContent = _t('unready');
-        readyBtn.classList.add('ready-active');
-      } else {
-        readyBtn.textContent = _t('ready');
-        readyBtn.classList.remove('ready-active');
-      }
-      readyBtn.onclick = function() {
-        send('player_ready');
-        myReady = !myReady;
-        // Optimistic update
-        if (players) {
-          const me = players.find(p => p.index === playerIndex && !p.isBot);
-          if (me) me.ready = myReady;
-        }
-        updateWaitingRoom();
-      };
+      readyBtn.style.display = 'none';
     }
 
-    // Start game button (host only)
+    // Start game button (host only) — unlocks as soon as 2+ players are seated
     if (startBtn) {
       startBtn.style.display = isHost ? '' : 'none';
       if (isHost) {
-        const allReady = players && players.filter(p => !p.isBot).every(p => p.ready);
         const totalPlayers = players ? players.length : 0;
         const minPlayers = roomMinPlayers || (SOLO_GAMES.indexOf(game) >= 0 ? 1 : 2);
-        const canStart = allReady && totalPlayers >= minPlayers;
+        const canStart = totalPlayers >= minPlayers;
         startBtn.disabled = !canStart;
         startBtn.classList.toggle('disabled', !canStart);
-        setInlineHint(startBtn, 'startHint', canStart || !allReady ? '' : _t('need_more_players').replace('%s', minPlayers)); // the status line below already says "waiting for everyone to be ready"
+        setInlineHint(startBtn, 'startHint', canStart ? '' : _t('need_more_players').replace('%s', minPlayers));
       } else {
         setInlineHint(startBtn, 'startHint', '');
       }
@@ -1857,19 +1965,20 @@
       addBotBtn.disabled = roomFull;
       addBotBtn.classList.toggle('disabled', roomFull);
       addBotBtn.onclick = function() {
+        const curBots = players ? players.filter(p => p.isBot).length : 0;
+        saveOptField('botCount', Math.min(maxSlots - 1, curBots + 1));
         send('add_bot');
       };
     }
 
     // Status text
     if (waitingStatus) {
-      const allReady = players && players.filter(p => !p.isBot).every(p => p.ready);
       const totalPlayers = players ? players.length : 0;
       const minNeeded = SOLO_GAMES.indexOf(game) >= 0 ? 1 : 2;
-      if (allReady && totalPlayers >= minNeeded) {
-        waitingStatus.textContent = isHost ? _t('all_ready_start') : _t('waiting_host_start');
+      if (totalPlayers >= minNeeded) {
+        waitingStatus.textContent = isHost ? _t('ir_ready_to_start') : _t('waiting_host_start');
       } else {
-        waitingStatus.textContent = _t('waiting_all_ready');
+        waitingStatus.textContent = _t('ir_waiting_more');
       }
     }
   }
@@ -2245,7 +2354,7 @@
   }
 
   function showResult(winner) {
-    if (game === 'mahjong-sichuan' || game === 'mahjong-cantonese') return;
+    if (game === 'mahjong-sichuan' || game === 'mahjong-cantonese' || game === 'indianrummy') return;
     if (game !== 'texas') exitFullscreen();
     const overlay = el.overlay;
     const resultEl = el.resultText;
@@ -2433,6 +2542,10 @@
 
   var pendingRestart = false; // non-host clicked "play again", waiting for host
 
+  window.resetRummyScores = function() {
+    if (isHost) send('reset_scores', {});
+  };
+
   window.doRestart = function() {
     // Host: confirm before restarting. Non-host: request host to restart.
     if (isHost) {
@@ -2496,6 +2609,59 @@
     setTimeout(function() {
       window.location.replace('/');
     }, 350);
+  };
+
+  window.openProfileMenuModal = function() {
+    var existing = document.getElementById('gnProfileModal');
+    if (existing) existing.remove();
+    var prof = (window.GNSession && GNSession.getProfile) ? GNSession.getProfile() : {};
+    var curName = prof.name || (players && players.find(function(p) { return p.index === playerIndex && !p.isBot; }) || {}).name || '';
+    var curAv = prof.avatar || (players && players.find(function(p) { return p.index === playerIndex && !p.isBot; }) || {}).avatar || '😊';
+    var emojis = ['😊','😂','🤣','😍','😎','🤩','😇','🤠','💀','👻','🎃','🤖','👾','🐱','🐶','🦊','🐼','🐸','🦄','🐙','🌈','⭐','🔥','❤️','🍕','🎸','⚽','🚀','🎯','💰','🧩','🎲','🃏','🏆'];
+    var back = document.createElement('div');
+    back.id = 'gnProfileModal';
+    back.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.65);z-index:120;display:flex;align-items:center;justify-content:center;padding:16px;';
+    var card = document.createElement('div');
+    card.style.cssText = 'width:min(380px,100%);background:var(--surface,#171C1E);color:var(--text,#DFE3E6);border:1px solid var(--border,#3F4943);border-radius:16px;padding:18px;display:flex;flex-direction:column;gap:12px;box-shadow:0 20px 50px rgba(0,0,0,0.5);';
+    card.innerHTML =
+      '<div style="font-size:17px;font-weight:700;">' + escapeHtml(_t('ir_profile_title')) + '</div>' +
+      '<input id="gnProfName" maxlength="8" value="' + escapeHtml(curName) + '" style="padding:10px 12px;border-radius:10px;border:1px solid var(--border,#3F4943);background:var(--bg,#0F1416);color:inherit;font-size:14px;font-weight:600;">' +
+      '<div id="gnProfEmojis" style="display:flex;flex-wrap:wrap;gap:6px;max-height:150px;overflow-y:auto;"></div>' +
+      '<div style="display:flex;justify-content:flex-end;gap:8px;">' +
+        '<button type="button" class="btn btn-outline btn-sm" id="gnProfCancel">' + escapeHtml(_t('ir_confirm_cancel')) + '</button>' +
+        '<button type="button" class="btn btn-accent btn-sm" id="gnProfSave">' + escapeHtml(_t('ir_save')) + '</button>' +
+      '</div>';
+    back.appendChild(card);
+    document.body.appendChild(back);
+    var selectedAv = curAv;
+    var grid = card.querySelector('#gnProfEmojis');
+    emojis.forEach(function(em) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = em;
+      b.style.cssText = 'width:34px;height:34px;border-radius:8px;border:2px solid ' + (em === selectedAv ? '#FACC15' : 'transparent') + ';background:rgba(255,255,255,0.06);font-size:18px;cursor:pointer;';
+      b.onclick = function() {
+        selectedAv = em;
+        grid.querySelectorAll('button').forEach(function(x) { x.style.borderColor = 'transparent'; });
+        b.style.borderColor = '#FACC15';
+      };
+      grid.appendChild(b);
+    });
+    card.querySelector('#gnProfCancel').onclick = function() { back.remove(); };
+    back.onclick = function(e) { if (e.target === back) back.remove(); };
+    card.querySelector('#gnProfSave').onclick = function() {
+      var nm = card.querySelector('#gnProfName').value.trim();
+      if (nm) {
+        send('set_name', { name: nm });
+        if (window.GNSession) GNSession.saveName(nm);
+      }
+      if (selectedAv) {
+        send('set_avatar', { avatar: selectedAv });
+        if (window.GNSession) GNSession.saveAvatar(selectedAv);
+      }
+      back.remove();
+      if (roomPhase !== 'playing') updateWaitingRoom();
+    };
   };
 
   window.openAvatarDrawer = function() {

@@ -1940,10 +1940,106 @@
     'gd_tbl_player': 'Player',
     'gd_tbl_team': 'Team',
 
+    // Indian Rummy (ir_)
+    'ir_wrong_show_msg': '%s made a wrong show (+80)',
+    'ir_arrange_banner': '%s declared! Arrange your cards and Submit (%ss)',
+    'ir_arrange_submitted': 'Submitted! Waiting for other players (%ss)...',
+    'ir_submit_melds': 'Submit',
+    'ir_confirm_drop_title': 'Confirm Drop',
+    'ir_confirm_drop_msg': 'Drop for -%s?',
+    'ir_confirm_declare_title': 'Confirm Declare',
+    'ir_confirm_declare_msg': 'Declare with this card?',
+    'ir_confirm_cancel': 'Cancel',
+    'ir_confirm_ok': 'Confirm',
+    'ir_wrong_show_badge': 'Wrong Show (+80)',
+    'ir_dropped_badge': 'Dropped',
+    'ir_winner_badge': 'Winner',
+    'ir_round_history': 'Round History',
+    'ir_round_col': 'Round',
+    'ir_player_col': 'Player',
+    'ir_total_col': 'Total (Lowest Leads)',
+    'ir_no_rounds_yet': 'No completed rounds yet.',
+    'ir_next_round': 'Next round',
+    'ir_reset_scores': 'Reset scores',
+    'ir_reset_scores_confirm': 'Reset all round scores to 0?',
+    'ir_view_table': 'View Table',
+    'ir_close': 'Close',
+    'ir_waiting_host': 'Waiting for host...',
+    'ir_reconnecting': 'Reconnecting...',
+    'ir_offline_tag': 'offline',
+    'ir_bot_away': 'Bot (away)',
+    'ir_spectator_banner': 'Spectating — You will join the next round if a seat is free.',
+    'ir_timeout_autodrop': '%s timed out twice and was auto-dropped.',
+    'ir_quick_play': 'Quick Play',
+    'ir_pin_placeholder': '4-digit PIN (optional)',
+    'ir_pin_prompt': 'Enter 4-digit room PIN:',
+    'ir_pin_badge': 'PIN: %s',
+    'ir_pin_locked': 'PIN Protected',
+    'ir_change_profile': 'Change Name / Avatar',
+    'ir_profile_title': 'Name & Avatar',
+    'ir_save': 'Save',
+    'ir_waiting_more': 'Waiting for at least 2 players...',
+    'ir_ready_to_start': 'Ready! Tap Start Game when everyone is in.',
+    'ir_match_mode': 'Match Mode',
+    'ir_mode_endless': 'Endless',
+    'ir_mode_rounds': 'Fixed Rounds',
+    'ir_mode_pool101': 'Pool 101',
+    'ir_mode_pool201': 'Pool 201',
+    'ir_fixed_rounds_label': 'Rounds',
+    'ir_rounds_n': '%s Rounds',
+    'ir_start_now': 'Start now',
+    'ir_next_round_in': 'Next round in %ss',
+    'ir_ready_btn': 'Ready (%s/%s)',
+    'ir_ready_done': 'Ready ✓ (%s/%s)',
+    'ir_eliminated_badge': 'Eliminated',
+    'ir_match_over_title': '🏆 Match Winner: %s',
+    'ir_final_ranking': 'Final Ranking',
+    'ir_play_again': 'Play again',
+    'ir_group_btn': 'Group',
+
+    // Social / Entertainment (Phase 1)
+    'ir_react_btn': 'React',
+    'ir_react_tray_title': 'Send Reaction',
+    'ir_react_disabled': 'Reactions off (host)',
+    'ir_throw_to': 'Send to %s',
+    'ir_mute_player': 'Mute %s',
+    'ir_unmute_player': 'Unmute %s',
+    'ir_hide_anims_off': 'Animations: On',
+    'ir_hide_anims_on': 'Animations: Hidden',
+    'ir_host_reactions_on': 'Room Reactions: On',
+    'ir_host_reactions_off': 'Room Reactions: Off',
+    'ir_react_laugh': 'Laugh',
+    'ir_react_cry': 'Cry',
+    'ir_react_angry': 'Angry',
+    'ir_react_shocked': 'Shocked',
+    'ir_react_cool': 'Cool',
+    'ir_react_love': 'Love',
+    'ir_react_clap': 'Clap',
+    'ir_react_fire': 'Fire',
+    'ir_react_sleepy': 'Sleepy',
+    'ir_react_thinking': 'Thinking',
+    'ir_react_party': 'Party',
+    'ir_react_facepalm': 'Facepalm',
+    'ir_throw_tomato': 'Tomato',
+    'ir_throw_flower': 'Flower',
+    'ir_throw_chai': 'Chai',
+    'ir_throw_paper_plane': 'Paper Plane',
+    'ir_winner_banner_title': '%s Won Round %s!',
+    'ir_winner_banner_sub': 'Champion of the Table',
+    'ir_winner_banner_you': 'You Won Round %s!',
+    'ir_winner_banner_sub_you': 'Spectacular Show!',
+
   };
-  if (!window.__ACTIVE_LANG) window.__ACTIVE_LANG = 'en';
-  // _t function only needed in zh.js; en.js expects zh.js to have defined it
-  // Init from localStorage (primacy to zh.js which loads first)
-  var saved = localStorage.getItem('lang');
-  if (saved) window.__ACTIVE_LANG = saved;
+  window.__ACTIVE_LANG = 'en';
+  window._t = function(key) {
+    var pack = window.__LANG && window.__LANG.en;
+    if (pack && pack[key] !== undefined) return pack[key];
+    return key;
+  };
+  window._tf = function(key) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    var s = window._t(key);
+    var i = 0;
+    return String(s).replace(/%s/g, function() { return args[i++] !== undefined ? args[i - 1] : '%s'; });
+  };
 })();

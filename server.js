@@ -11,15 +11,10 @@ const { applyBotFallback } = require('./games/lib/bot-fallback');
 const MATCH_GAMES = ['chess', 'checkers', 'reversi', 'go9', 'gomoku', 'chinesechess'];
 const startupLogPath = path.join(__dirname, 'android-startup.log');
 
-// Language packs
-const SERVER_LANGS = {
-  zh: require('./lang/server-zh'),
-  en: require('./lang/server-en'),
-};
+// Language pack (English only)
+const SERVER_EN = require('./lang/server-en');
 function serverT(room, key) {
-  const lang = (room && room._lang) || 'zh';
-  const pack = SERVER_LANGS[lang] || SERVER_LANGS.zh;
-  return pack[key] || key;
+  return SERVER_EN[key] || key;
 }
 // Startup trace is only for Android crash triage (nodejs-mobile reports platform 'android');
 // elsewhere it would append ~70 sync writes per start. GAMENEST_STARTUP_LOG=1 forces it on.
@@ -124,7 +119,7 @@ function roomShareUrl(req, room) {
     if (lan) host = `${lan.ip}:${activePort}`;
   }
   const proto = req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
-  return `${proto}://${host}/?room=${encodeURIComponent(room)}`;
+  return `${proto}://${host}/game.html?room=${encodeURIComponent(room)}`;
 }
 
 app.get('/api/share-url', (req, res) => {
@@ -181,6 +176,7 @@ app.get('/api/rooms', (req, res) => {
       maxPlayers: room.maxPlayers,
       hostName: hostInfo ? hostInfo.name : 'Host',
       phase: room.phase,
+      hasPin: !!room.pin,
       createdAt: room.createdAt || now,
     });
   }
@@ -381,7 +377,7 @@ function generateRoomId(minLen) {
   return id;
 }
 
-function createRoom(ws, gameType, lang) {
+function createRoom(ws, gameType, lang, pin) {
   const gameMod = gameRegistry[gameType];
   if (!gameMod) { return null; }
   let initialState;
@@ -395,10 +391,11 @@ function createRoom(ws, gameType, lang) {
   // Never overwrite a live room; after many collisions fall back to longer IDs.
   let roomId = generateRoomId();
   for (let tries = 0; rooms.has(roomId); tries++) roomId = generateRoomId(tries > 20 ? 5 : 0);
+  const cleanPin = (typeof pin === 'string' && /^\d{4}$/.test(pin.trim())) ? pin.trim() : null;
   const room = {
     game: gameType,
     maxPlayers: gameMod.maxPlayers,
-    _lang: lang || 'zh',
+    _lang: lang || 'en',
     players: new Map(),
     bots: new Map(),
     state: initialState,
@@ -409,14 +406,83 @@ function createRoom(ws, gameType, lang) {
     _realtimeTimer: null,
     // Lobby phase system
     phase: 'lobby',            // 'lobby' | 'ready' | 'playing'
-    readyPlayers: new Set(),   // Set of player indices that are ready
-    options: {},               // Game-specific options (e.g. requireBreak)
+    readyPlayers: new Set([0]),   // Host counts as ready
+    spectators: new Map(),     // ws -> { name, avatar, playerId, resumeToken }
+    options: {},               // Game-specific options
+    social: {
+      reactionsEnabled: true,
+      chatEnabled: true,
+      lastReactAt: new Map(),
+      botReactedRound: new Map(),
+      _botRoundNum: 1,
+    },
     isPrivate: false,
+    pin: cleanPin,
     createdAt: Date.now(),
   };
-  room.players.set(ws, { name: 'Player 1', index: 0, avatar: '😊', resumeToken: crypto.randomUUID(), disconnectedAt: null });
+  room.players.set(ws, { name: 'Player 1', index: 0, avatar: '😊', resumeToken: crypto.randomUUID(), playerId: null, disconnectedAt: null, awayBot: false });
   rooms.set(roomId, room);
   return { roomId, room };
+}
+
+const VALID_REACTIONS = new Set([
+  'laugh', 'cry', 'angry', 'shocked', 'cool', 'love',
+  'clap', 'fire', 'sleepy', 'thinking', 'party', 'facepalm',
+]);
+const VALID_THROWABLES = new Set(['tomato', 'flower', 'chai', 'paper_plane']);
+const BOT_REACTION_POOL = ['laugh', 'cool', 'clap', 'fire', 'thinking', 'party'];
+
+function getSocialSettings(room) {
+  if (!room.social) {
+    room.social = {
+      reactionsEnabled: true,
+      chatEnabled: true,
+      lastReactAt: new Map(),
+      botReactedRound: new Map(),
+      _botRoundNum: 1,
+    };
+  }
+  return {
+    reactionsEnabled: room.social.reactionsEnabled !== false,
+    chatEnabled: room.social.chatEnabled !== false,
+  };
+}
+
+function broadcastSocial(room, data) {
+  const payload = JSON.stringify(data);
+  for (const client of room.players.keys()) {
+    if (client.readyState === 1) client.send(payload);
+  }
+  if (room.spectators) {
+    for (const spec of room.spectators.keys()) {
+      if (spec.readyState === 1) spec.send(payload);
+    }
+  }
+}
+
+function maybeTriggerBotReaction(room, botIdx) {
+  if (!room || room.game !== 'indianrummy' || !room.state) return;
+  const s = getSocialSettings(room);
+  if (!s.reactionsEnabled) return;
+  const roundNum = room.state.roundNumber || 1;
+  if (room.social._botRoundNum !== roundNum) {
+    room.social._botRoundNum = roundNum;
+    room.social.botReactedRound = new Map();
+  }
+  if (room.social.botReactedRound.has(botIdx)) return;
+  if (Math.random() > 0.28) return;
+  room.social.botReactedRound.set(botIdx, true);
+  const emojiId = BOT_REACTION_POOL[Math.floor(Math.random() * BOT_REACTION_POOL.length)];
+  setTimeout(() => {
+    if (!rooms.has(room._roomId) || !room.state) return;
+    if (!getSocialSettings(room).reactionsEnabled) return;
+    broadcastSocial(room, {
+      type: 'room_reaction',
+      fromIndex: botIdx,
+      emojiId,
+      ts: Date.now(),
+    });
+  }, 350 + Math.floor(Math.random() * 650));
 }
 
 function sendToRoom(room, data, excludeWs) {
@@ -460,10 +526,13 @@ function roomPlayersList(room) {
   const list = [];
   for (const [client, info] of room.players) {
     const isHost = room.players.get(room.hostWS) === info;
+    const isAwayBot = !!info.awayBot;
     list.push({
-      name: info.name,
+      name: isAwayBot ? (info.name + ' (Bot)') : info.name,
       index: info.index,
       isBot: false,
+      awayBot: isAwayBot,
+      offline: !!info.disconnectedAt,
       avatar: info.avatar || '😊',
       ready: room.readyPlayers.has(info.index),
       isHost,
@@ -472,6 +541,11 @@ function roomPlayersList(room) {
   }
   if (room.bots) {
     for (const [index, bot] of room.bots) {
+      let ownedByAway = false;
+      for (const [, pInfo] of room.players) {
+        if (pInfo.awayBot && pInfo.index === index) { ownedByAway = true; break; }
+      }
+      if (ownedByAway) continue;
       list.push({
         name: bot.name,
         index,
@@ -484,6 +558,38 @@ function roomPlayersList(room) {
   }
   list.sort((a, b) => a.index - b.index);
   return list;
+}
+
+function handSeatToAwayBot(room, ws, info) {
+  if (!room || !info || room.phase !== 'playing') return;
+  if (info._awayTimer) { clearTimeout(info._awayTimer); info._awayTimer = null; }
+  if (room.hostWS === ws) {
+    const nextHuman = Array.from(room.players.keys()).find(c => c !== ws && c.readyState === 1);
+    if (nextHuman) {
+      room.hostWS = nextHuman;
+      broadcastHostChanged(room);
+    }
+  }
+  const botMod = botRegistry[room.game];
+  const botsAllowed = !room.options || room.options.allowAwayBots !== false;
+  if (botsAllowed && botMod) {
+    info.awayBot = true;
+    const b = botMod.createBot(info.index);
+    b.name = info.name;
+    room.bots.set(info.index, b);
+    broadcastRoom(room, { type: 'room_update', phase: room.phase, players: roomPlayersList(room), options: room.options });
+    broadcastGameView(room, 'game_state');
+    scheduleBotMove(room);
+  } else if (room.state && Array.isArray(room.state.dropped) && !room.state.dropped[info.index]) {
+    room.state.dropped[info.index] = true;
+    room.state.scores[info.index] = (room.state.turnCounts && room.state.turnCounts[info.index] === 0) ? 20 : 40;
+    if (room.state.currentPlayer === info.index) {
+      skipDisconnectedTurn(room);
+    }
+    broadcastRoom(room, { type: 'room_update', phase: room.phase, players: roomPlayersList(room), options: room.options });
+    broadcastGameView(room, 'game_state');
+    scheduleBotMove(room);
+  }
 }
 
 function getCurrentActor(state, gameMod) {
@@ -595,6 +701,13 @@ function broadcastGameView(room, msgType) {
   for (const [client, info] of room.players) {
     if (client.readyState === 1) {
       client.send(JSON.stringify({ type: t, state: viewFor(room, info.index), players, match, yourTurn: isYourTurn(room, gameMod, info.index) }));
+    }
+  }
+  if (room.spectators) {
+    for (const [client] of room.spectators) {
+      if (client.readyState === 1) {
+        client.send(JSON.stringify({ type: t, state: viewFor(room, -1), players, match, yourTurn: false, isSpectator: true }));
+      }
     }
   }
 }
@@ -875,6 +988,16 @@ function schedulePhaseTimer(room, gameMod) {
         if (state.winner !== null && state.winner !== undefined) return;
         try {
           gameMod.onTimeout(state);
+          if (state.handToBotPlayer != null) {
+            const seatIdx = state.handToBotPlayer;
+            state.handToBotPlayer = null;
+            for (const [w, info] of room.players) {
+              if (info.index === seatIdx && !info.awayBot) {
+                handSeatToAwayBot(room, w, info);
+                break;
+              }
+            }
+          }
           if ((gameMod.getPhaseDeadline(state) || 0) === deadline) {
             // The timeout did not advance anything: don't re-arm a 0ms timer on the same deadline,
             // retry in 1s instead.
@@ -1029,6 +1152,7 @@ function scheduleBotMove(room) {
       // 麻将：bot 胡牌也先结算再广播，客户端才不会先看到 0 分再被 round_end 修正
       checkMahjongRoundEnd(room);
       broadcastGameView(room);
+      if (!err && room.game === 'indianrummy') maybeTriggerBotReaction(room, cp);
       scheduleBotMove(room);
     } catch (e) {
       // The fallback runs inside a timer: it must never throw out of the callback.
@@ -1178,13 +1302,17 @@ wss.on('connection', (ws) => {
 
     // --- create_room ---
     if (type === 'create_room') {
-      const { game, lang } = data || {};
+      const { game, lang, pin } = data || {};
       if (typeof game !== 'string' || !gameRegistry[game]) {
         ws.send(JSON.stringify({ type: 'error', message: serverT(currentRoom, 'invalid_game_type') }));
         return;
       }
       if (currentRoom) leaveCurrentRoom();
-      const result = createRoom(ws, game, typeof lang === 'string' && lang ? lang : 'zh');
+      const result = createRoom(ws, game, typeof lang === 'string' && lang ? lang : 'en', pin);
+      if (result && data && typeof data.playerId === 'string' && data.playerId) {
+        const hostInfo = result.room.players.get(ws);
+        if (hostInfo) hostInfo.playerId = data.playerId.slice(0, 64);
+      }
       if (!result) {
         ws.send(JSON.stringify({ type: 'error', message: serverT(currentRoom, 'create_room_failed') }));
         return;
@@ -1201,6 +1329,9 @@ wss.on('connection', (ws) => {
         phase: currentRoom.phase,
         options: currentRoom.options,
         isPrivate: !!currentRoom.isPrivate,
+        hasPin: !!currentRoom.pin,
+        hostPin: currentRoom.pin || null,
+        socialSettings: getSocialSettings(currentRoom),
         resumeToken: currentRoom.players.get(ws).resumeToken,
       }));
       return;
@@ -1311,7 +1442,7 @@ wss.on('connection', (ws) => {
 
     // --- join_room ---
     if (type === 'join_room') {
-      const { roomId, resumeToken, lang } = data || {};
+      const { roomId, resumeToken, playerId, pin, lang } = data || {};
       const room = typeof roomId === 'string' ? rooms.get(roomId) : null;
       if (!room) {
         ws.send(JSON.stringify({ type: 'error', code: 'ROOM_NOT_FOUND', message: serverT(currentRoom, 'room_not_found') }));
@@ -1319,23 +1450,33 @@ wss.on('connection', (ws) => {
       }
       if (currentRoom && currentRoom !== room) leaveCurrentRoom();
       // Resume an existing seat after returning to the lobby / temporary disconnect.
-      const resumable = typeof resumeToken === 'string' && resumeToken && Array.from(room.players.entries())
-        .find(([, info]) => info.resumeToken === resumeToken);
+      const resumable = Array.from(room.players.entries()).find(([, info]) =>
+        (typeof resumeToken === 'string' && resumeToken && info.resumeToken === resumeToken) ||
+        (typeof playerId === 'string' && playerId && info.playerId === playerId)
+      );
       if (resumable) {
         const oldWs = resumable[0];
         const info = resumable[1];
         if (info._disconnectTimer) clearTimeout(info._disconnectTimer);
+        if (info._awayTimer) clearTimeout(info._awayTimer);
         info._disconnectTimer = null;
+        info._awayTimer = null;
         info.disconnectedAt = null;
         info._left = false;
+        if (info.awayBot) {
+          info.awayBot = false;
+          room.bots.delete(info.index);
+        }
+        if (typeof playerId === 'string' && playerId) info.playerId = playerId.slice(0, 64);
         room.players.delete(oldWs);
         room.players.set(ws, info);
         if (room.hostWS === oldWs) room.hostWS = ws;
+        room.readyPlayers.add(info.index);
         currentRoomId = roomId;
         currentRoom = room;
         ws.send(JSON.stringify({ type: 'room_joined', roomId, game: room.game, maxPlayers: room.maxPlayers, minPlayers: minPlayersOf(room),
           playerIndex: info.index, players: roomPlayersList(room), state: viewFor(room, info.index), match: room.match || null, phase: room.phase,
-          options: room.options, isPrivate: !!room.isPrivate, resumeToken: info.resumeToken }));
+          options: room.options, isPrivate: !!room.isPrivate, hasPin: !!room.pin, hostPin: (room.hostWS === ws ? (room.pin || null) : null), socialSettings: getSocialSettings(room), resumeToken: info.resumeToken }));
         sendToRoom(room, {
           type: 'room_update',
           phase: room.phase,
@@ -1343,6 +1484,48 @@ wss.on('connection', (ws) => {
           options: room.options,
           isPrivate: !!room.isPrivate,
         }, ws);
+        if (room.phase === 'playing' && room.state) broadcastGameView(room, 'game_state');
+        return;
+      }
+      // Enforce optional 4-digit room PIN for new joiners/spectators
+      if (room.pin) {
+        const cleanPin = typeof pin === 'string' ? pin.trim() : '';
+        if (!cleanPin) {
+          ws.send(JSON.stringify({ type: 'error', code: 'PIN_REQUIRED', roomId, message: serverT(room, 'pin_required') }));
+          return;
+        }
+        if (cleanPin !== room.pin) {
+          ws.send(JSON.stringify({ type: 'error', code: 'WRONG_PIN', roomId, message: serverT(room, 'wrong_pin') }));
+          return;
+        }
+      }
+      // Late joiner while playing -> spectator (joins next round if seat is free)
+      if (room.phase === 'playing' && room.game === 'indianrummy') {
+        room.spectators = room.spectators || new Map();
+        room.spectators.set(ws, {
+          name: 'Spectator',
+          avatar: '👀',
+          playerId: typeof playerId === 'string' ? playerId.slice(0, 64) : null,
+          resumeToken: crypto.randomUUID(),
+        });
+        currentRoomId = roomId;
+        currentRoom = room;
+        ws.send(JSON.stringify({
+          type: 'room_joined',
+          roomId,
+          game: room.game,
+          maxPlayers: room.maxPlayers, minPlayers: minPlayersOf(room),
+          playerIndex: -1,
+          isSpectator: true,
+          players: roomPlayersList(room),
+          state: viewFor(room, -1),
+          match: room.match || null,
+          phase: room.phase,
+          options: room.options,
+          isPrivate: !!room.isPrivate,
+          socialSettings: getSocialSettings(room),
+          resumeToken: room.spectators.get(ws).resumeToken,
+        }));
         return;
       }
       // Check if already in this room (reconnect)
@@ -1360,6 +1543,8 @@ wss.on('connection', (ws) => {
           state: viewFor(room, existing[1].index), match: room.match || null,
           phase: room.phase,
           options: room.options,
+          isPrivate: !!room.isPrivate,
+          socialSettings: getSocialSettings(room),
           isPrivate: !!room.isPrivate,
         }));
         return;
@@ -1398,7 +1583,8 @@ wss.on('connection', (ws) => {
         ws.send(JSON.stringify({ type: 'error', message: serverT(currentRoom, 'room_full') }));
         return;
       }
-      room.players.set(ws, { name: `Player ${idx + 1}`, index: idx, avatar: '😊', resumeToken: crypto.randomUUID(), disconnectedAt: null });
+      room.players.set(ws, { name: `Player ${idx + 1}`, index: idx, avatar: '😊', resumeToken: crypto.randomUUID(), playerId: typeof playerId === 'string' ? playerId.slice(0, 64) : null, disconnectedAt: null, awayBot: false });
+      room.readyPlayers.add(idx);
       if (room.players.size === 1) room.hostWS = ws;
       currentRoomId = roomId;
       currentRoom = room;
@@ -1416,6 +1602,9 @@ wss.on('connection', (ws) => {
         phase: room.phase,
         options: room.options,
         isPrivate: !!room.isPrivate,
+        hasPin: !!room.pin,
+        hostPin: (room.hostWS === ws ? (room.pin || null) : null),
+        socialSettings: getSocialSettings(room),
         resumeToken: room.players.get(ws).resumeToken,
       }));
       sendToRoom(room, {
@@ -1475,12 +1664,6 @@ wss.on('connection', (ws) => {
         ws.send(JSON.stringify({ type: 'error', message: serverT(currentRoom, 'min_players').replace('%s', minPlayers) }));
         return;
       }
-      const allReady = Array.from(currentRoom.players.values())
-        .every(p => currentRoom.readyPlayers.has(p.index));
-      if (!allReady) {
-        ws.send(JSON.stringify({ type: 'error', message: serverT(currentRoom, 'all_ready_required') }));
-        return;
-      }
 
       compactSeats(currentRoom); // seats must be 0..n-1 for initGame
       // return_to_room clears the state; a start from the waiting room needs a fresh one
@@ -1499,6 +1682,106 @@ wss.on('connection', (ws) => {
       broadcastGameView(currentRoom, 'game_started');
       scheduleRealtimeGame(currentRoom);
       scheduleBotMove(currentRoom);
+      return;
+    }
+
+    // --- send_reaction / send_throwable / set_social_setting (Phase 1 Social) ---
+    if (type === 'send_reaction') {
+      if (!currentRoom) return;
+      const pInfo = currentRoom.players.get(ws);
+      if (!pInfo) {
+        ws.send(JSON.stringify({ type: 'error', code: 'soc_spectator_blocked', message: serverT(currentRoom, 'soc_spectator_blocked') }));
+        return;
+      }
+      const social = getSocialSettings(currentRoom);
+      if (!social.reactionsEnabled) {
+        ws.send(JSON.stringify({ type: 'error', code: 'soc_reactions_disabled', message: serverT(currentRoom, 'soc_reactions_disabled') }));
+        return;
+      }
+      const emojiId = data && typeof data.emojiId === 'string' ? data.emojiId : '';
+      if (!VALID_REACTIONS.has(emojiId)) {
+        ws.send(JSON.stringify({ type: 'error', code: 'soc_invalid_reaction', message: serverT(currentRoom, 'soc_invalid_reaction') }));
+        return;
+      }
+      const now = Date.now();
+      const last = currentRoom.social.lastReactAt.get(pInfo.index) || 0;
+      if (now - last < 2000) {
+        ws.send(JSON.stringify({ type: 'error', code: 'soc_rate_limit', message: serverT(currentRoom, 'soc_rate_limit') }));
+        return;
+      }
+      currentRoom.social.lastReactAt.set(pInfo.index, now);
+      broadcastSocial(currentRoom, {
+        type: 'room_reaction',
+        fromIndex: pInfo.index,
+        emojiId,
+        ts: now,
+      });
+      return;
+    }
+
+    if (type === 'send_throwable') {
+      if (!currentRoom) return;
+      const pInfo = currentRoom.players.get(ws);
+      if (!pInfo) {
+        ws.send(JSON.stringify({ type: 'error', code: 'soc_spectator_blocked', message: serverT(currentRoom, 'soc_spectator_blocked') }));
+        return;
+      }
+      const social = getSocialSettings(currentRoom);
+      if (!social.reactionsEnabled) {
+        ws.send(JSON.stringify({ type: 'error', code: 'soc_reactions_disabled', message: serverT(currentRoom, 'soc_reactions_disabled') }));
+        return;
+      }
+      const throwableId = data && typeof data.throwableId === 'string' ? data.throwableId : '';
+      const targetIndex = data && typeof data.targetIndex === 'number' ? data.targetIndex : -1;
+      const targetExists = Number.isInteger(targetIndex) && targetIndex !== pInfo.index &&
+        roomPlayersList(currentRoom).some(p => p.index === targetIndex);
+      if (!VALID_THROWABLES.has(throwableId) || !targetExists) {
+        ws.send(JSON.stringify({ type: 'error', code: 'soc_invalid_throwable', message: serverT(currentRoom, 'soc_invalid_throwable') }));
+        return;
+      }
+      const now = Date.now();
+      const last = currentRoom.social.lastReactAt.get(pInfo.index) || 0;
+      if (now - last < 2000) {
+        ws.send(JSON.stringify({ type: 'error', code: 'soc_rate_limit', message: serverT(currentRoom, 'soc_rate_limit') }));
+        return;
+      }
+      currentRoom.social.lastReactAt.set(pInfo.index, now);
+      broadcastSocial(currentRoom, {
+        type: 'room_throwable',
+        fromIndex: pInfo.index,
+        targetIndex,
+        throwableId,
+        ts: now,
+      });
+      return;
+    }
+
+    if (type === 'set_social_setting') {
+      if (!currentRoom) return;
+      if (ws !== currentRoom.hostWS) {
+        ws.send(JSON.stringify({ type: 'error', code: 'soc_host_only', message: serverT(currentRoom, 'soc_host_only') }));
+        return;
+      }
+      getSocialSettings(currentRoom);
+      const { key, enabled } = data || {};
+      if (key === 'reactionsEnabled' || key === 'chatEnabled') {
+        currentRoom.social[key] = !!enabled;
+        broadcastSocial(currentRoom, {
+          type: 'room_social_settings',
+          ...getSocialSettings(currentRoom),
+        });
+      }
+      return;
+    }
+
+    if (type === 'reset_scores') {
+      if (!currentRoom || currentRoom.game !== 'indianrummy' || !currentRoom.state) return;
+      if (ws !== currentRoom.hostWS) return;
+      const n = Array.isArray(currentRoom.state.hands) ? currentRoom.state.hands.length : 0;
+      currentRoom.state.cumulativeScore = Array(n).fill(0);
+      currentRoom.state.roundHistory = [];
+      currentRoom.state.roundNumber = 1;
+      broadcastGameView(currentRoom, 'game_state');
       return;
     }
 
@@ -1759,6 +2042,45 @@ wss.on('connection', (ws) => {
           roundNumber: (currentRoom.state.roundNumber || 1) + (currentRoom.state.winner != null ? 1 : 0),
         };
       }
+      var prevIR = null;
+      if (currentRoom.state && currentRoom.game === 'indianrummy' &&
+          Array.isArray(currentRoom.state.cumulativeScore) &&
+          currentRoom.state.cumulativeScore.length === totalPlayers) {
+        prevIR = {
+          cumulativeScore: currentRoom.state.cumulativeScore.slice(),
+          roundHistory: Array.isArray(currentRoom.state.roundHistory) ? currentRoom.state.roundHistory.slice() : [],
+          roundNumber: (currentRoom.state.roundNumber || 1) + (currentRoom.state.winner != null ? 1 : 0),
+          timeoutRounds: Array.isArray(currentRoom.state.timeoutRounds) ? currentRoom.state.timeoutRounds.slice() : Array(totalPlayers).fill(0),
+        };
+      }
+      // Seat any waiting spectators into free slots for the next round
+      if (currentRoom.spectators && currentRoom.spectators.size > 0) {
+        const occ = new Set();
+        for (const [, pInfo] of currentRoom.players) occ.add(pInfo.index);
+        for (const [bIdx] of currentRoom.bots) occ.add(bIdx);
+        for (const [specWs, specInfo] of Array.from(currentRoom.spectators.entries())) {
+          if (specWs.readyState !== 1) { currentRoom.spectators.delete(specWs); continue; }
+          let freeIdx = -1;
+          for (let i = 0; i < currentRoom.maxPlayers; i++) {
+            if (!occ.has(i)) { freeIdx = i; break; }
+          }
+          if (freeIdx === -1) break;
+          occ.add(freeIdx);
+          currentRoom.spectators.delete(specWs);
+          const seatInfo = {
+            name: uniqueRoomName(currentRoom, specWs, specInfo.name || `Player ${freeIdx + 1}`),
+            index: freeIdx,
+            avatar: specInfo.avatar || '😊',
+            resumeToken: specInfo.resumeToken || crypto.randomUUID(),
+            playerId: specInfo.playerId || null,
+            disconnectedAt: null,
+            awayBot: false,
+          };
+          currentRoom.players.set(specWs, seatInfo);
+          specWs.send(JSON.stringify({ type: 'player_index_updated', playerIndex: freeIdx, isSpectator: false }));
+          totalPlayers++;
+        }
+      }
       // 多局比赛：上一局已分出结果、比赛还没结束时交换座位，轮流先手
       if (currentRoom.match && !currentRoom.match.over && currentRoom.state && currentRoom.state.winner != null) {
         swapMatchSeats(currentRoom);
@@ -1798,6 +2120,12 @@ wss.on('connection', (ws) => {
         currentRoom.state.cumulativeScore = prevBT.cumulativeScore;
         currentRoom.state.roundNumber = prevBT.roundNumber;
       }
+      if (prevIR) {
+        currentRoom.state.cumulativeScore = prevIR.cumulativeScore;
+        currentRoom.state.roundHistory = prevIR.roundHistory;
+        currentRoom.state.roundNumber = prevIR.roundNumber;
+        if (prevIR.timeoutRounds) currentRoom.state.timeoutRounds = prevIR.timeoutRounds;
+      }
 
       if (gameMod && gameMod.initGame) {
         gameMod.initGame(currentRoom.state, totalPlayers);
@@ -1809,6 +2137,106 @@ wss.on('connection', (ws) => {
       broadcastGameView(currentRoom, 'game_state');
       scheduleRealtimeGame(currentRoom);
       scheduleBotMove(currentRoom);
+      return;
+    }
+
+    // --- send_reaction / send_throwable / set_social_setting (Phase 1 Social) ---
+    if (type === 'send_reaction') {
+      if (!currentRoom) return;
+      const pInfo = currentRoom.players.get(ws);
+      if (!pInfo) {
+        ws.send(JSON.stringify({ type: 'error', code: 'soc_spectator_blocked', message: serverT(currentRoom, 'soc_spectator_blocked') }));
+        return;
+      }
+      const social = getSocialSettings(currentRoom);
+      if (!social.reactionsEnabled) {
+        ws.send(JSON.stringify({ type: 'error', code: 'soc_reactions_disabled', message: serverT(currentRoom, 'soc_reactions_disabled') }));
+        return;
+      }
+      const emojiId = data && typeof data.emojiId === 'string' ? data.emojiId : '';
+      if (!VALID_REACTIONS.has(emojiId)) {
+        ws.send(JSON.stringify({ type: 'error', code: 'soc_invalid_reaction', message: serverT(currentRoom, 'soc_invalid_reaction') }));
+        return;
+      }
+      const now = Date.now();
+      const last = currentRoom.social.lastReactAt.get(pInfo.index) || 0;
+      if (now - last < 2000) {
+        ws.send(JSON.stringify({ type: 'error', code: 'soc_rate_limit', message: serverT(currentRoom, 'soc_rate_limit') }));
+        return;
+      }
+      currentRoom.social.lastReactAt.set(pInfo.index, now);
+      broadcastSocial(currentRoom, {
+        type: 'room_reaction',
+        fromIndex: pInfo.index,
+        emojiId,
+        ts: now,
+      });
+      return;
+    }
+
+    if (type === 'send_throwable') {
+      if (!currentRoom) return;
+      const pInfo = currentRoom.players.get(ws);
+      if (!pInfo) {
+        ws.send(JSON.stringify({ type: 'error', code: 'soc_spectator_blocked', message: serverT(currentRoom, 'soc_spectator_blocked') }));
+        return;
+      }
+      const social = getSocialSettings(currentRoom);
+      if (!social.reactionsEnabled) {
+        ws.send(JSON.stringify({ type: 'error', code: 'soc_reactions_disabled', message: serverT(currentRoom, 'soc_reactions_disabled') }));
+        return;
+      }
+      const throwableId = data && typeof data.throwableId === 'string' ? data.throwableId : '';
+      const targetIndex = data && typeof data.targetIndex === 'number' ? data.targetIndex : -1;
+      const targetExists = Number.isInteger(targetIndex) && targetIndex !== pInfo.index &&
+        roomPlayersList(currentRoom).some(p => p.index === targetIndex);
+      if (!VALID_THROWABLES.has(throwableId) || !targetExists) {
+        ws.send(JSON.stringify({ type: 'error', code: 'soc_invalid_throwable', message: serverT(currentRoom, 'soc_invalid_throwable') }));
+        return;
+      }
+      const now = Date.now();
+      const last = currentRoom.social.lastReactAt.get(pInfo.index) || 0;
+      if (now - last < 2000) {
+        ws.send(JSON.stringify({ type: 'error', code: 'soc_rate_limit', message: serverT(currentRoom, 'soc_rate_limit') }));
+        return;
+      }
+      currentRoom.social.lastReactAt.set(pInfo.index, now);
+      broadcastSocial(currentRoom, {
+        type: 'room_throwable',
+        fromIndex: pInfo.index,
+        targetIndex,
+        throwableId,
+        ts: now,
+      });
+      return;
+    }
+
+    if (type === 'set_social_setting') {
+      if (!currentRoom) return;
+      if (ws !== currentRoom.hostWS) {
+        ws.send(JSON.stringify({ type: 'error', code: 'soc_host_only', message: serverT(currentRoom, 'soc_host_only') }));
+        return;
+      }
+      getSocialSettings(currentRoom);
+      const { key, enabled } = data || {};
+      if (key === 'reactionsEnabled' || key === 'chatEnabled') {
+        currentRoom.social[key] = !!enabled;
+        broadcastSocial(currentRoom, {
+          type: 'room_social_settings',
+          ...getSocialSettings(currentRoom),
+        });
+      }
+      return;
+    }
+
+    if (type === 'reset_scores') {
+      if (!currentRoom || currentRoom.game !== 'indianrummy' || !currentRoom.state) return;
+      if (ws !== currentRoom.hostWS) return;
+      const n = Array.isArray(currentRoom.state.hands) ? currentRoom.state.hands.length : 0;
+      currentRoom.state.cumulativeScore = Array(n).fill(0);
+      currentRoom.state.roundHistory = [];
+      currentRoom.state.roundNumber = 1;
+      broadcastGameView(currentRoom, 'game_state');
       return;
     }
 
@@ -1829,14 +2257,26 @@ wss.on('connection', (ws) => {
     // --- leave_room (go back to lobby, with grace period for resume) ---
     if (type === 'leave_room') {
       if (!currentRoom) return;
+      if (currentRoom.spectators && currentRoom.spectators.has(ws)) {
+        currentRoom.spectators.delete(ws);
+        ws.send(JSON.stringify({ type: 'left_room' }));
+        return;
+      }
       const info = currentRoom.players.get(ws);
       if (!info) return;
       // Don't delete immediately — start grace timer so the player can resume
       info.disconnectedAt = Date.now();
       info._left = true; // the socket close that follows must not shorten this 5-minute window
       if (info._disconnectTimer) clearTimeout(info._disconnectTimer);
+      if (info._awayTimer) clearTimeout(info._awayTimer);
       const leftRoom = currentRoom, leftRoomId = currentRoomId; // not the connection-scoped vars: the socket may join another room
-      info._disconnectTimer = setTimeout(() => expireSeat(leftRoom, leftRoomId, ws, info), 300000);  // 5-minute grace for rejoin
+      info._disconnectTimer = setTimeout(() => expireSeat(leftRoom, leftRoomId, ws, info), 600000);  // 10-minute grace for rejoin
+      if (leftRoom.phase === 'playing' && leftRoom.game === 'indianrummy') {
+        handSeatToAwayBot(leftRoom, ws, info);
+      } else if (leftRoom.hostWS === ws) {
+        const nextHuman = Array.from(leftRoom.players.keys()).find(c => c !== ws && c.readyState === 1);
+        if (nextHuman) { leftRoom.hostWS = nextHuman; broadcastHostChanged(leftRoom); }
+      }
       ws.send(JSON.stringify({ type: 'left_room' }));
       return;
     }
@@ -1913,15 +2353,23 @@ wss.on('connection', (ws) => {
 
   ws.on('close', () => {
     if (currentRoom && currentRoomId) {
+      if (currentRoom.spectators && currentRoom.spectators.has(ws)) {
+        currentRoom.spectators.delete(ws);
+        return;
+      }
       const info = currentRoom.players.get(ws);
       if (!info) return;
       const room = currentRoom, roomId = currentRoomId;
-      if (!info._left) { // leave_room already armed the longer 5-minute window
+      if (!info._left) { // leave_room already armed the longer window
         info.disconnectedAt = Date.now();
         if (info._disconnectTimer) clearTimeout(info._disconnectTimer);
-        info._disconnectTimer = setTimeout(() => expireSeat(room, roomId, ws, info), disconnectGraceMs(room));
+        info._disconnectTimer = setTimeout(() => expireSeat(room, roomId, ws, info), Math.max(disconnectGraceMs(room), 600000));
+        if (room.phase === 'playing' && room.game === 'indianrummy' && !info.awayBot) {
+          if (info._awayTimer) clearTimeout(info._awayTimer);
+          info._awayTimer = setTimeout(() => handSeatToAwayBot(room, ws, info), 60000);
+        }
       }
-      broadcastRoom(room, { type: 'player_left', players: roomPlayersList(room), phase: room.phase });
+      broadcastRoom(room, { type: 'room_update', phase: room.phase, players: roomPlayersList(room), options: room.options });
     }
   });
 });

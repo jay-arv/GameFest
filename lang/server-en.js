@@ -12,6 +12,8 @@ module.exports = {
   'game_no_ai': 'This game does not support AI',
   'room_full': 'Room is full',
   'room_not_found': 'Room not found or has ended',
+  'pin_required': 'This room requires a 4-digit PIN',
+  'wrong_pin': 'Incorrect room PIN',
   'game_started': 'Game already started',
   'host_only_start': 'Only the host can start the game',
   'min_players': 'At least %s players needed (add AI to fill seats)',
@@ -435,4 +437,12 @@ module.exports = {
   'gd_invalid_return': 'Please choose a card to return',
   'gd_return_too_high': 'Returned card must be rank 10 or lower',
   'gd_already_returned': 'You have already returned a tribute card',
+
+  // Social / Entertainment (Phase 1)
+  'soc_rate_limit': 'Please wait 2 seconds between reactions',
+  'soc_reactions_disabled': 'Reactions are turned off by the host',
+  'soc_spectator_blocked': 'Spectators cannot send reactions',
+  'soc_invalid_reaction': 'Invalid reaction',
+  'soc_invalid_throwable': 'Invalid throwable or target',
+  'soc_host_only': 'Only the host can change room social settings',
 };
