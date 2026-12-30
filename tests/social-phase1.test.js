@@ -119,7 +119,12 @@ test('Phase 1 server social: reactions, throwables, 2s rate-limit, host toggle, 
       await delay(120);
       assert.ok(host.msgs.some((m) => m.type === 'room_throwable' && m.throwableId === 'paper_plane'));
 
-      // Verify invalid reaction/throwable rejection after waiting cooldown
+      // Verify all new food / drinks / fun throwables work cleanly & unknown IDs reject
+      await delay(2050);
+      host.send({ type: 'send_throwable', data: { targetIndex: 1, throwableId: 'biryani' } });
+      await delay(100);
+      assert.ok(host.msgs.some((m) => m.type === 'room_throwable' && m.throwableId === 'biryani'));
+
       await delay(2050);
       host.send({ type: 'send_reaction', data: { emojiId: 'not_real' } });
       await delay(80);
@@ -127,6 +132,9 @@ test('Phase 1 server social: reactions, throwables, 2s rate-limit, host toggle, 
       host.send({ type: 'send_throwable', data: { targetIndex: 0, throwableId: 'tomato' } }); // self-target
       await delay(80);
       assert.ok(host.msgs.some((m) => m.type === 'error' && m.code === 'soc_invalid_throwable'));
+      host.send({ type: 'send_throwable', data: { targetIndex: 1, throwableId: 'unknown_item' } });
+      await delay(80);
+      assert.ok(host.msgs.filter((m) => m.type === 'error' && m.code === 'soc_invalid_throwable').length >= 2);
 
       // 10-player setup check
       const h10 = await connectClient();
@@ -163,35 +171,47 @@ test('Phase 1 client files: office muted default, 12 reactions, 4 throwables, mu
     assert.ok(enSrc.includes(`'ir_react_${id}'`), `missing en key ir_react_${id}`);
     assert.ok(irSrc.includes(`id: '${id}'`), `missing renderer reaction ${id}`);
   }
-  for (const tid of ['tomato', 'flower', 'chai', 'paper_plane']) {
+  const allThrowables = [
+    'egg', 'chicken', 'mutton', 'biryani', 'fish_fry', 'parotta', 'samosa', 'pizza',
+    'chai', 'juice', 'ice_cream', 'cake', 'chocolate', 'sweet',
+    'tomato', 'flower', 'paper_plane', 'slipper', 'bomb', 'bouquet', 'crown', 'poop',
+  ];
+  for (const tid of allThrowables) {
     assert.ok(enSrc.includes(`'ir_throw_${tid}'`), `missing en key ir_throw_${tid}`);
     assert.ok(irSrc.includes(`id: '${tid}'`), `missing renderer throwable ${tid}`);
   }
+  assert.ok(rcSrc.includes("window.confirm(_t('ir_confirm_lobby'))"), 'lobby confirmation missing in room-client.js');
 
-  // Non-blocking FX layer and reduced-motion rule
+  // Non-blocking FX layer, winner banner sizing & reduced-motion rule
   assert.ok(irSrc.includes('.ir-fx-layer{position:absolute;top:0;left:0;right:0;pointer-events:none;z-index:25;overflow:hidden;}'));
+  assert.ok(irSrc.includes('width:min(400px,90vw)'));
   assert.ok(irSrc.includes('@media(prefers-reduced-motion:reduce)'));
 
   // Quick syntax/load sanity via node vm for renderer + en pack
   const renderersMap = new Map();
+  let lastTimerMs = null;
+  let lastTimerCb = null;
   const sandbox = {
-    window: { gameRenderers: renderersMap, __LANG: {} },
+    window: { gameRenderers: renderersMap, __LANG: {}, innerWidth: 1200, innerHeight: 700 },
     document: {
       title: 'GameNest',
       hidden: false,
       head: { appendChild: () => {} },
-      body: { classList: { add: () => {}, remove: () => {} } },
-      createElement: () => ({ style: {}, classList: { add: () => {}, remove: () => {} }, setAttribute: () => {} }),
+      body: { classList: { add: () => {}, remove: () => {} }, appendChild: () => {}, contains: () => false },
+      createElement: () => ({ style: {}, classList: { add: () => {}, remove: () => {} }, setAttribute: () => {}, getContext: () => null }),
       addEventListener: () => {},
       getElementById: () => null,
+      querySelector: () => null,
     },
     localStorage: { getItem: () => null, setItem: () => {} },
     sessionStorage: { getItem: () => null, setItem: () => {} },
     navigator: {},
-    setTimeout: () => 1,
+    setTimeout: (fn, ms) => { lastTimerCb = fn; lastTimerMs = ms; return 1; },
     clearTimeout: () => {},
     setInterval: () => 1,
     clearInterval: () => {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
     console,
   };
   sandbox.window.window = sandbox.window;
@@ -200,21 +220,23 @@ test('Phase 1 client files: office muted default, 12 reactions, 4 throwables, mu
   sandbox._tf = sandbox.window._tf;
   assert.equal(sandbox.window._t('ir_react_btn'), 'React');
   assert.equal(sandbox.window._t('ir_throw_paper_plane'), 'Paper Plane');
-  assert.equal(sandbox.window._t('ir_winner_banner_sub'), 'Champion of the Table');
+  assert.equal(sandbox.window._t('ir_throw_biryani'), 'Biryani');
   vm.runInNewContext(irSrc, sandbox);
   assert.ok(renderersMap.has('indianrummy'));
 
-  // Verify festive fireworks winner banner & modal banner render when state.winner !== null
+  // Verify festive fireworks winner banner, gold seat glow, 5s round timer & 8s match timer
   assert.ok(irSrc.includes('ir-winner-banner'));
-  assert.ok(irSrc.includes('ir-fx-firework'));
-  assert.ok(irSrc.includes('irModalFestiveBanner'));
+  assert.ok(irSrc.includes('is-winner-seat'));
+  assert.ok(irSrc.includes('ir-sky-canvas'));
 
   sandbox.window.CardUI = { render: () => '<div class="pc-card pc-md">A</div>' };
   sandbox.window._players = [
     { index: 0, name: 'Aravind', avatar: '😎', isHost: true },
     { index: 1, name: 'Bot', avatar: '🤖', isBot: true },
   ];
-  const gameRoot = { innerHTML: '' };
+  sandbox.window.getPlayerName = (idx) => (sandbox.window._players[idx] && sandbox.window._players[idx].name) || ('P' + (idx + 1));
+  sandbox.window.getPlayerAvatar = (idx) => (sandbox.window._players[idx] && sandbox.window._players[idx].avatar) || '😊';
+  const gameRoot = { innerHTML: '', onclick: null };
   const fxLayer = { style: {}, innerHTML: '', appendChild: () => {}, getBoundingClientRect: () => ({ width: 800, height: 300, top: 0, left: 0 }) };
   const container = {
     querySelector: (sel) => (sel === '.ir-shell-wrap' ? container : (sel === '.ir-game-root' ? gameRoot : (sel === '.ir-fx-layer' ? fxLayer : null))),
@@ -232,7 +254,7 @@ test('Phase 1 client files: office muted default, 12 reactions, 4 throwables, mu
     cumulativeScore: [0, 10],
     dropped: [false, false],
     wrongShow: [false, false],
-    turnCounts: [1, 1],
+    turnCounts: [3, 1],
     playerMelds: [
       { groups: [[{ id: 'm1', suit: 's', rank: 'A' }, { id: 'm2', suit: 's', rank: '2' }, { id: 'm3', suit: 's', rank: '3' }]], ungrouped: [] },
       { groups: [], ungrouped: [{ id: 'c2', suit: 'c', rank: 'K' }] },
@@ -240,7 +262,23 @@ test('Phase 1 client files: office muted default, 12 reactions, 4 throwables, mu
     roundHistory: [{ round: 1, winner: 0, scores: [0, 5] }, { round: 2, winner: 0, scores: [0, 10] }],
   };
   renderersMap.get('indianrummy').render(winState, container, 0, 0);
-  assert.ok(gameRoot.innerHTML.includes('id="irWinnerBanner"'), 'festive winner banner above table missing');
-  assert.ok(gameRoot.innerHTML.includes('id="irModalFestiveBanner"'), 'festive modal banner missing');
-  assert.ok(gameRoot.innerHTML.includes('You Won Round 2!'), 'winner title missing');
+  assert.ok(gameRoot.innerHTML.includes('id="irWinnerBanner"'), 'round winner banner missing');
+  assert.ok(gameRoot.innerHTML.includes('🏆 Aravind wins!'), 'round winner text missing');
+  assert.ok(gameRoot.innerHTML.includes('is-winner-seat'), 'winner seat gold glow class missing');
+  assert.ok(gameRoot.innerHTML.includes('id="irDropBtn"'), 'Drop button should stay visible on turn 3+');
+  assert.ok(gameRoot.innerHTML.includes('Drop (-80)'), 'Drop penalty should be -80 when turnCounts >= 2');
+  assert.ok(!gameRoot.innerHTML.includes('id="irResultModal"'), 'Result modal should wait 5s celebration before opening');
+  assert.equal(lastTimerMs, 5000);
+
+  // Tapping skips immediately to result popup
+  assert.equal(typeof gameRoot.onclick, 'function');
+  gameRoot.onclick({});
+  assert.ok(gameRoot.innerHTML.includes('id="irResultModal"'), 'Tapping during celebration should open result modal');
+
+  // Match winner uses 8s timer and match crown banner
+  winState.roundNumber = 3;
+  winState.matchWinner = 1;
+  renderersMap.get('indianrummy').render(winState, container, 0, 0);
+  assert.ok(gameRoot.innerHTML.includes('👑 Bot wins the match!'), 'match winner text missing');
+  assert.equal(lastTimerMs, 8000);
 });

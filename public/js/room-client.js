@@ -2595,6 +2595,9 @@
   };
 
   window.doLeaveRoom = function() {
+    if (roomId && typeof window.confirm === 'function') {
+      if (!window.confirm(_t('ir_confirm_lobby'))) return;
+    }
     resetResultWaitState();
     if (typeof window._beforeLeaveRoom === 'function') window._beforeLeaveRoom();
     // 页面马上要 location.replace 跳走，showLobby() 不会执行，必须在这里主动解锁横屏

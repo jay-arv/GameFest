@@ -830,7 +830,8 @@ exports.handleMove = (move, state, playerIndex) => {
 
   if (move.action === 'drop') {
     if (state.phase !== 'draw') return 'You can only drop at the start of your turn before drawing';
-    const penalty = (state.turnCounts[playerIndex] || 0) === 0 ? 20 : 40;
+    const tc = state.turnCounts[playerIndex] || 0;
+    const penalty = tc === 0 ? 20 : (tc === 1 ? 40 : 80);
     state.dropped[playerIndex] = true;
     state.scores[playerIndex] = penalty;
     state.lastAction = { player: playerIndex, type: 'drop', penalty };
@@ -929,7 +930,8 @@ exports.onTimeout = (state) => {
   state.consecutiveTimeouts[p] = (state.consecutiveTimeouts[p] || 0) + 1;
 
   if (state.consecutiveTimeouts[p] >= 2) {
-    const penalty = (state.turnCounts[p] || 0) <= 1 ? 20 : 40;
+    const tcAfter = state.turnCounts[p] || 0;
+    const penalty = tcAfter <= 1 ? 20 : (tcAfter === 2 ? 40 : 80);
     state.dropped[p] = true;
     state.scores[p] = penalty;
     state.lastAction = { player: p, type: 'timeout_drop', penalty };

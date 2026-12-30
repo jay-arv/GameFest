@@ -445,4 +445,5 @@ module.exports = {
   'soc_invalid_reaction': 'Invalid reaction',
   'soc_invalid_throwable': 'Invalid throwable or target',
   'soc_host_only': 'Only the host can change room social settings',
+  'ir_drop_limit': 'Drop is only allowed on your first two turns',
 };

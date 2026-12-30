@@ -429,7 +429,11 @@ const VALID_REACTIONS = new Set([
   'laugh', 'cry', 'angry', 'shocked', 'cool', 'love',
   'clap', 'fire', 'sleepy', 'thinking', 'party', 'facepalm',
 ]);
-const VALID_THROWABLES = new Set(['tomato', 'flower', 'chai', 'paper_plane']);
+const VALID_THROWABLES = new Set([
+  'egg', 'chicken', 'mutton', 'biryani', 'fish_fry', 'parotta', 'samosa', 'pizza',
+  'chai', 'juice', 'ice_cream', 'cake', 'chocolate', 'sweet',
+  'tomato', 'flower', 'paper_plane', 'slipper', 'bomb', 'bouquet', 'crown', 'poop',
+]);
 const BOT_REACTION_POOL = ['laugh', 'cool', 'clap', 'fire', 'thinking', 'party'];
 
 function getSocialSettings(room) {

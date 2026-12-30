@@ -140,13 +140,36 @@ test('indianrummy: wrong declare gives 80-point penalty and continues for others
   assert.equal(s.phase, 'draw');
 });
 
-test('indianrummy: drop penalty and last standing wins', () => {
+test('indianrummy: drop penalty (-20 turn 1, -40 turn 2, -80 turn 3+) and last standing wins', () => {
   const s = rummy.createState();
-  rummy.initGame(s, 2);
+  rummy.initGame(s, 3);
   assert.equal(rummy.handleMove({ action: 'drop' }, s, 0), null);
-  assert.equal(s.winner, 1);
+  assert.equal(s.winner, null);
   assert.equal(s.scores[0], 20);
-  assert.equal(s.scores[1], 0);
+
+  // Player 1 plays 1 turn (draw + discard) -> turnCounts[1] = 1 -> middle drop -40
+  assert.equal(rummy.handleMove({ action: 'draw_deck' }, s, 1), null);
+  assert.equal(rummy.handleMove({ action: 'discard', cardId: s.hands[1][0].id }, s, 1), null);
+  assert.equal(rummy.handleMove({ action: 'draw_deck' }, s, 2), null);
+  assert.equal(rummy.handleMove({ action: 'discard', cardId: s.hands[2][0].id }, s, 2), null);
+  assert.equal(s.currentPlayer, 1);
+
+  // Check turn 2 middle drop (-40) without consuming turn yet using a copy
+  const sMid = JSON.parse(JSON.stringify(s));
+  assert.equal(rummy.handleMove({ action: 'drop' }, sMid, 1), null);
+  assert.equal(sMid.scores[1], 40);
+
+  // Player 1 plays 2nd turn -> turnCounts[1] = 2 -> turn 3+ drop is -80
+  assert.equal(rummy.handleMove({ action: 'draw_deck' }, s, 1), null);
+  assert.equal(rummy.handleMove({ action: 'discard', cardId: s.hands[1][0].id }, s, 1), null);
+  assert.equal(rummy.handleMove({ action: 'draw_deck' }, s, 2), null);
+  assert.equal(rummy.handleMove({ action: 'discard', cardId: s.hands[2][0].id }, s, 2), null);
+  assert.equal(s.currentPlayer, 1);
+  assert.equal(s.turnCounts[1], 2);
+
+  assert.equal(rummy.handleMove({ action: 'drop' }, s, 1), null);
+  assert.equal(s.scores[1], 80);
+  assert.equal(s.winner, 2);
 });
 
 for (const count of [2, 6, 10]) {
